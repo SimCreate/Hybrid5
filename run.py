@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one local Hybrid5 r49rc3 process. No SSH, remote installation or service changes."""
+"""Run one local Hybrid5 process with the r49rc3 profiles."""
 import argparse
 import hashlib
 from ipaddress import IPv4Address, IPv4Network
@@ -89,6 +89,8 @@ def main():
     parser.add_argument("--network", type=Path)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--mode", choices=("original", "guard16"), default="guard16")
+    parser.add_argument("--no-continuous", action="store_true",
+                        help="Use the original fixed batches on the coordinator")
     parser.add_argument("--check", action="store_true", help="validate configuration only")
     args = parser.parse_args()
     role = args.role
@@ -108,6 +110,8 @@ def main():
                     f"engram-l14-r{rank}of4.bin"]
     elif role == "coord":
         env.update(profile(args.mode))
+        if args.no_continuous:
+            env["HYBRID5_CONTINUOUS"] = "0"
         required = ["coord_5090.dsw", "engram_hashmap.bin"] + [f"mtp_r{i}.dsw" for i in range(4)]
     elif role == "api":
         required = ["tokenizer.json"]

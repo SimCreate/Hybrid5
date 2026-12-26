@@ -1,4 +1,8 @@
-# Hybrid5 r49rc3 source release
+# Hybrid5 r50cb3 continuous batching
+
+The [coordinator scheduler](src/continuous.inc) admits requests during decoding, releases KV reservations on completion or disconnect, and restores the single-stream path when one request remains. It retains the r49rc3 profiles. See [validation and operating notes](CONTINUOUS.ko.md).
+
+## Hybrid5 r49rc3 source release
 
 This tree packages the 25 December 2026 Hybrid5 deployment for DeepSeek V4.1 Flash 1214. We checked the coordinator, worker, relay, authenticated API and profile manifests. Both measured r49rc3 modes reference the same native release manifest. See [code origins](THIRD_PARTY.md) for the upstream code used throughout the engine.
 

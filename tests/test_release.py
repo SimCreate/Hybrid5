@@ -74,6 +74,12 @@ class ReleaseTests(TestCase):
                 if role == "coord":
                     self.assertEqual(env["HYBRID5_HOT"], "608")
                     self.assertIn("HYBRID5_LOCAL_GUARD", env)
+                    self.assertNotIn("HYBRID5_CONTINUOUS", env)
+                    with patch.object(sys, "argv", args + ["--no-continuous"]), \
+                            patch("run.os.execve") as fallback, patch("run.os.umask"), \
+                            patch("run.resource.setrlimit"):
+                        run.main()
+                    self.assertEqual(fallback.call_args.args[2]["HYBRID5_CONTINUOUS"], "0")
 
     def test_both_tables(self):
         path = ROOT / "benchmarks/summarize.py"

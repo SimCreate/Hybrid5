@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -913,6 +914,9 @@ __global__ void k_restore_carry_row(const float* src_kv, const float* src_sc, fl
 // random draw independent of the number of proposed or rejected tokens.
 struct Sampling { uint64_t seed; float inv_temp; float draft_inv_temp; };
 __constant__ Sampling sampler;
+// Each row of a packed graph follows its own target distribution. Solo
+// kernels are separately instantiated to retain the scalar constant load.
+__constant__ Sampling packed_sampler[kMaxR];
 __device__ unsigned int route_frequency[kLayers][kExperts][2];
 __global__ void count_routes(const int* ids, int R, int layer){
   int i=threadIdx.x;
@@ -969,20 +973,22 @@ __device__ __forceinline__ uint64_t sample_mix(uint64_t x) {
   x *= 0x94D049BB133111EBull;
   return x ^ (x >> 32);
 }
-__device__ __forceinline__ float sample_noise(int pos, int id) {
-  uint64_t base = sample_mix(sampler.seed) ^ (uint64_t(uint32_t(pos)) * 0x9E3779B97F4A7C15ull);
+__device__ __forceinline__ float sample_noise(int pos, int id, uint64_t seed) {
+  uint64_t base = sample_mix(seed) ^ (uint64_t(uint32_t(pos)) * 0x9E3779B97F4A7C15ull);
   uint64_t hash = sample_mix(base + uint64_t(id) * 0xD1B54A32D192ED03ull);
   float u = fminf(0x1.fffffep-1f,(float(hash >> 40) + 0.5f) * 0x1p-24f);
   return -logf(-logf(u));
 }
-__device__ __forceinline__ float target_score(float logit, int pos, int id) {
-  if (!sampler.inv_temp) return logit;
-  return logit * sampler.inv_temp + sample_noise(pos,id);
+__device__ __forceinline__ float target_score(float logit,int pos,int id,Sampling s) {
+  if (!s.inv_temp) return logit;
+  return logit*s.inv_temp + sample_noise(pos,id,s.seed);
 }
 
 // Use the same noise for both bounds and the final score.
+template<bool Packed=false>
 __global__ void __launch_bounds__(1024)
-k_cert_prep_5090(const float* C, const bf16* x, const float* B, int R, float* logits, uint8_t* mask, const int32_t* pos) {
+k_cert_prep_5090(const float* C, const bf16* x, const float* B, int R, float* logits, uint8_t* mask, const int32_t* pos,int base=0) {
+  const Sampling draw=Packed?packed_sampler[base+blockIdx.x]:sampler;
   __shared__ float sv[1024];
   __shared__ float s_norm;
   __shared__ float s_thresh;
@@ -1005,7 +1011,7 @@ k_cert_prep_5090(const float* C, const bf16* x, const float* B, int R, float* lo
   const float* c = C + (size_t)b * kVocab;
   float m = -INFINITY;
   for (int i = t; i < kVocab; i += 1024) {
-    const float lo = target_score(c[i] - n * B[i],pos[b],i);
+    const float lo = target_score(c[i] - n * B[i],pos[b],i,draw);
     if (lo > m) m = lo;
   }
   sv[t] = m;
@@ -1022,8 +1028,8 @@ k_cert_prep_5090(const float* C, const bf16* x, const float* B, int R, float* lo
   for (int i = t; i < kVocab; i += 1024) {
     l[i] = -INFINITY;
     float hi = c[i] + n * B[i] + 1e-3f;
-    if (sampler.inv_temp && hi * sampler.inv_temp + 17.0f < T && !all) continue;
-    if (all || !(target_score(hi,pos[b],i) < T)) mask[i >> 4] = 1;
+    if (draw.inv_temp && hi * draw.inv_temp + 17.0f < T && !all) continue;
+    if (all || !(target_score(hi,pos[b],i,draw) < T)) mask[i >> 4] = 1;
   }
 }
 
@@ -1072,7 +1078,9 @@ __global__ void k_engram_apply_5090_R(bf16* x, const bf16* e_kv, const float* w_
   }
 }
 
-__global__ void k_argmax_vocab_R(const float* logits, int32_t* out_ids, float* out_vals, const int32_t* pos) {
+template<bool Packed=false>
+__global__ void k_argmax_vocab_R(const float* logits, int32_t* out_ids, float* out_vals, const int32_t* pos,int base=0) {
+  const Sampling draw=Packed?packed_sampler[base+blockIdx.x]:sampler;
   __shared__ float sv[1024];
   __shared__ int si[1024];
   const int r = blockIdx.x;
@@ -1081,7 +1089,7 @@ __global__ void k_argmax_vocab_R(const float* logits, int32_t* out_ids, float* o
   int idx = 0;
   for (int i = threadIdx.x; i < kVocab; i += blockDim.x) {
     float v = row[i];
-    if (isfinite(v)) v = target_score(v,pos[r],i);
+    if (isfinite(v)) v = target_score(v,pos[r],i,draw);
     if (v > best) {
       best = v;
       idx = i;
@@ -1320,7 +1328,7 @@ k_ds1_markov_fp8(int j, const int* ids, dspark::Cand* gcand, const uint16_t* mem
   const int row = g * 8 + (lane >> 2);
   float v = __fadd_rn(logits[(size_t)j * kVocab + row], acc);
   if ((lane & 3) == 0) dl[(size_t)j * kVocab + row] = v;
-  if (sampler.draft_inv_temp) v = v * sampler.draft_inv_temp + sample_noise(positions[j],row);
+  if (sampler.draft_inv_temp) v = v * sampler.draft_inv_temp + sample_noise(positions[j],row,sampler.seed);
   int id = row;
 #pragma unroll
   for (int o = 16; o >= 4; o >>= 1) {
@@ -1956,20 +1964,20 @@ class LocalDspark5090 {
     CK(cudaMalloc(&kv_buf, (size_t)dspark::kBlocks * attn::kRing * kHead));
     CK(cudaMalloc(&sc_buf, (size_t)dspark::kBlocks * attn::kRing * (kHead / 32)));
   }
-  void save_snapshot(uint8_t* kv_buf, uint8_t* sc_buf, cudaStream_t st) {
+  void save_snapshot(uint8_t* kv_buf, uint8_t* sc_buf, cudaStream_t st,int lane=0) {
     const size_t kv_sz = (size_t)attn::kRing * kHead;
     const size_t sc_sz = (size_t)attn::kRing * (kHead / 32);
     for (int b = 0; b < dspark::kBlocks; ++b) {
-      CK(cudaMemcpyAsync(kv_buf + b * kv_sz, ring_[b].kv, kv_sz, cudaMemcpyDeviceToDevice, st));
-      CK(cudaMemcpyAsync(sc_buf + b * sc_sz, ring_[b].sc, sc_sz, cudaMemcpyDeviceToDevice, st));
+      CK(cudaMemcpyAsync(kv_buf + b * kv_sz, ring_[b].kv+lane*kv_sz, kv_sz, cudaMemcpyDeviceToDevice, st));
+      CK(cudaMemcpyAsync(sc_buf + b * sc_sz, ring_[b].sc+lane*sc_sz, sc_sz, cudaMemcpyDeviceToDevice, st));
     }
   }
-  void load_snapshot(const uint8_t* kv_buf, const uint8_t* sc_buf, cudaStream_t st) {
+  void load_snapshot(const uint8_t* kv_buf, const uint8_t* sc_buf, cudaStream_t st,int lane=0) {
     const size_t kv_sz = (size_t)attn::kRing * kHead;
     const size_t sc_sz = (size_t)attn::kRing * (kHead / 32);
     for (int b = 0; b < dspark::kBlocks; ++b) {
-      CK(cudaMemcpyAsync(ring_[b].kv, kv_buf + b * kv_sz, kv_sz, cudaMemcpyDeviceToDevice, st));
-      CK(cudaMemcpyAsync(ring_[b].sc, sc_buf + b * sc_sz, sc_sz, cudaMemcpyDeviceToDevice, st));
+      CK(cudaMemcpyAsync(ring_[b].kv+lane*kv_sz, kv_buf + b * kv_sz, kv_sz, cudaMemcpyDeviceToDevice, st));
+      CK(cudaMemcpyAsync(ring_[b].sc+lane*sc_sz, sc_buf + b * sc_sz, sc_sz, cudaMemcpyDeviceToDevice, st));
     }
   }
 
@@ -3388,7 +3396,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     CK(cudaMalloc(&slot.data,bytes));
     dspark_local.alloc_snapshot(slot.ds_kv,slot.ds_sc);
   }
-  auto transfer_snapshot = [&](Snapshot& slot,bool save) {
+  auto transfer_snapshot = [&](Snapshot& slot,bool save,int lane=0,int window_base=0,int ring=kMainRing) {
     slot.used=++tick;
     size_t pos=slot.ids.size();
     auto* ptr=slot.data;
@@ -3398,26 +3406,29 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       ptr+=bytes;
     };
     int rows=std::min(128,(int)pos);
-    int begin=(pos-rows)%kMainRing;
-    int first=std::min(rows,kMainRing-begin);
+    int begin=(pos-rows)%ring;
+    int first=std::min(rows,ring-begin);
     auto window=[&](uint8_t* live,size_t stride) {
+      live+=window_base*stride;
       copy(live+begin*stride,first*stride);
       if(first<rows) copy(live,(rows-first)*stride);
     };
     for(auto& w:wins){window(w.kv,512);window(w.sc,16);}
     for(int k=0;k<4;k++){
       size_t count=pos/(k==3?1:2);
-      copy(ckv[k].kv,count*256); copy(ckv[k].sc,count*32);
-      copy(ik[k].k,count*64); copy(ik[k].sc,count*4);
-      copy(carry[k].kv,16*kHead*sizeof(float)); copy(carry[k].score,16*kHead*sizeof(float));
+      size_t off=size_t(lane)*kBatchContext/(k==3?1:2);
+      copy(ckv[k].kv+off*256,count*256); copy(ckv[k].sc+off*32,count*32);
+      copy(ik[k].k+off*64,count*64); copy(ik[k].sc+off*4,count*4);
+      copy(carry[k].kv+lane*16*kHead,16*kHead*sizeof(float));
+      copy(carry[k].score+lane*16*kHead,16*kHead*sizeof(float));
     }
     if(slot.spec) {
-      if(save) dspark_local.save_snapshot(slot.ds_kv,slot.ds_sc,st);
-      else dspark_local.load_snapshot(slot.ds_kv,slot.ds_sc,st);
+      if(save) dspark_local.save_snapshot(slot.ds_kv,slot.ds_sc,st,lane);
+      else dspark_local.load_snapshot(slot.ds_kv,slot.ds_sc,st,lane);
     }
     CK(cudaStreamSynchronize(st));
   };
-  auto save_kv_snapshot=[&](const std::vector<int32_t>& ids,bool spec) {
+  auto save_kv_snapshot=[&](const std::vector<int32_t>& ids,bool spec,int lane=-1) {
     Snapshot* dst=ids.size()>65536 ? &slots[0] : &slots[1];
     if(ids.size()<=65536) for(auto& slot:slots) {
       if(&slot==&slots[0]) continue;
@@ -3426,7 +3437,8 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     }
     dst->ids=ids;
     dst->spec=spec;
-    transfer_snapshot(*dst,true);
+    if(lane<0)transfer_snapshot(*dst,true);
+    else transfer_snapshot(*dst,true,lane,lane*kBatchWindow,kBatchWindow);
   };
 
   size_t free_b = 0, tot_b = 0;
@@ -3873,7 +3885,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
                                        d_keys, kstride, top, d_dense_scratch, true, st);
             } else {
               attn::IndexSel ps = (L == 20) ? attn::IndexSel{kPoolBlocks, (d_pool+start*kPoolBlocks), (d_poolkey+start*kPoolBlocks), kPoolBlocks} : attn::IndexSel{};
-              attn::index_dense(U(d_iqpre+off*kIdxQ), d_wproj+off*kIdxHeads, (d_pos+start*1), rope_yarn, take, ratio, batch_index(ik[kslot],islots,ratio), (batched?kBatchContext:max_ctx) / ratio, d_keys,
+              attn::index_dense(U(d_iqpre+off*kIdxQ), d_wproj+off*kIdxHeads, (d_pos+start*1), rope_yarn, take, ratio, batch_index(ik[kslot],islots,ratio), max_ctx / ratio, d_keys,
                                 kstride, d_bkeys, kstride / 8, top, ps, d_dense_scratch, true, st);
             }
           }
@@ -4055,13 +4067,15 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       dsk::rmsnorm((d_yraw+base*kDim), d_norm_w, R, kDim, kNormEps, d_hfin, nullptr, nullptr, st);
       dsk::gemv_fp8w_f32(d_hfin, R, d_head8, d_head8s, kVocab, kDim, d_cert_clog, dsk::GemvCfg{2, 1, 8}, st);
       CK(cudaMemsetAsync(d_cert_mask, 0, kVocab / 16, st));
-      k_cert_prep_5090<<<R, 1024, 0, st>>>(d_cert_clog, d_hfin, d_cert_B, R, d_logits, d_cert_mask, (d_pos+base*1));
+      if(batched)k_cert_prep_5090<true><<<R, 1024, 0, st>>>(d_cert_clog, d_hfin, d_cert_B, R, d_logits, d_cert_mask, (d_pos+base*1),base);
+      else k_cert_prep_5090<false><<<R, 1024, 0, st>>>(d_cert_clog, d_hfin, d_cert_B, R, d_logits, d_cert_mask, (d_pos+base*1));
       // The BF16 verification kernel accepts up to eight rows per call.
       // The mask is a union across rows, so subsets can share the same mask.
       for (int r0=0;r0<R;r0+=kDraftR)
         dsk::gemv_bf16x_norm_masked((d_yraw+base*kDim)+(size_t)r0*kDim,d_norm_w,kNormEps,std::min(kDraftR,R-r0),
                                     d_head_coded,kVocab,kDim,d_logits+(size_t)r0*kVocab,chead,d_cert_mask,st);
-      k_argmax_vocab_R<<<R, 1024, 0, st>>>(d_logits, (d_out_ids+base*1), d_out_vals,(d_pos+base*1));
+      if(batched)k_argmax_vocab_R<true><<<R, 1024, 0, st>>>(d_logits, (d_out_ids+base*1), d_out_vals,(d_pos+base*1),base);
+      else k_argmax_vocab_R<false><<<R, 1024, 0, st>>>(d_logits, (d_out_ids+base*1), d_out_vals,(d_pos+base*1));
       }
     if (with_ds_accept) CK(cudaStreamWaitEvent(st, ev_ds_out, 0));
     stamp(kLayers*8+1);
@@ -4072,6 +4086,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
   double ema_step_ms[kMaxR + 1] = {0.0, 14.0, 17.0, 20.0, 23.0, 26.0, 29.0, 32.0, 35.0};
   double ema_dspark_ms = 1.0;
   double verify_ms[kDraftR+1]{};
+  bool encoding_join=false;
   const bool log_spec=getenv("HYBRID5_SPEC_TRACE")!=nullptr;
 
   // Execute a step of R rows (1 <= R <= kMaxR) starting at pos0; optionally chains GPU-verify + DSpark with ZERO CPU sync!
@@ -4098,7 +4113,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     const size_t eu_b = engram_up_bytes(R);
     const size_t md_b = moe_down_bytes(R);
 
-    hot.enabled=hot.ready(R,hints.split);
+    hot.enabled=!encoding_join && hot.ready(R,hints.split);
     // Tiled execution reuses the mHC scratch for the next tile.
     hint_on=hints.slices && R<=std::min(hints.width,tile_rows);
     // Clear engram-up flags + single outgoing TX MoE flag BEFORE kicking off Sparks & GPU!
@@ -4580,9 +4595,9 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
         dsk::rmsnorm(yptr,d_norm_w,n,kDim,kNormEps,d_hfin,nullptr,nullptr,st);
         dsk::gemv_fp8w_f32(d_hfin,n,d_head8,d_head8s,kVocab,kDim,d_cert_clog,dsk::GemvCfg{2,1,8},st);
         CK(cudaMemsetAsync(d_cert_mask,0,kVocab/16,st));
-        k_cert_prep_5090<<<n,1024,0,st>>>(d_cert_clog,d_hfin,d_cert_B,n,d_logits,d_cert_mask,pos);
+        k_cert_prep_5090<false><<<n,1024,0,st>>>(d_cert_clog,d_hfin,d_cert_B,n,d_logits,d_cert_mask,pos);
         dsk::gemv_bf16x_norm_masked(yptr,d_norm_w,kNormEps,n,d_head_coded,kVocab,kDim,d_logits,chead,d_cert_mask,st);
-        k_argmax_vocab_R<<<n,1024,0,st>>>(d_logits,d_out_ids+base,d_out_vals,pos);
+        k_argmax_vocab_R<false><<<n,1024,0,st>>>(d_logits,d_out_ids+base,d_out_vals,pos);
       }
       CK(cudaMemcpyAsync(h_out_ids,d_out_ids,rows*4,cudaMemcpyDeviceToHost,st));
     }
@@ -4647,17 +4662,20 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
   while (true) {
     hot.quantum_mib=0;
     Client client;
-    if(pending.empty())client=read_client(srv);
+    if(resuming.fd>=0){client=std::move(resuming);resuming=Client{};}
+    else if(pending.empty())client=incoming.valid()?incoming.get():read_client(srv);
     else {client=std::move(pending.front());pending.pop_front();}
     if(client.fd==-2) break;
     if(client.fd<0) continue;
+    if(client.disconnected()){close(client.fd);continue;}
+    const bool resumed=client.generated!=0;
     tune_decode();
     configure_route();
     configure_hint();
     solo_route=false;
     int early_layers=0;
     double early_ms=0.;
-    if(batch_size>1 && client.eligible()) {
+    if(!resumed && batch_size>1 && client.eligible()) {
       std::vector<Client> group;
       int count=client.req.prompt_ids.size();
       group.push_back(std::move(client));
@@ -4743,7 +4761,13 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     int cfd=client.fd;
     Req& req=client.req;
 
-    int n_prompt = (int)req.prompt_ids.size();
+    int n_prompt = resumed?client.original:(int)req.prompt_ids.size();
+    std::vector<int32_t> hist;
+    if(resumed){
+      hist=std::move(req.prompt_ids);
+      hist.pop_back(); // the last token is still the next verifier input
+      req.prompt_ids.assign(hist.begin(),hist.begin()+n_prompt);
+    }
     req.max_tokens = std::min(req.max_tokens, max_ctx - n_prompt - kDraftR);
     const float inv = req.temperature > 0 ? 1.0f / req.temperature : 0.0f;
     const SpecPolicy policy=SpecPolicy::load();
@@ -4756,7 +4780,9 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       while (k < lim && a[k] == b[k]) ++k;
       return k;
     };
-    int pf_start = 0;
+    int pf_start = resumed?client.cached:0;
+    int shared=pf_start;
+    if(!resumed){
     int lcp_cur = calc_lcp(cached_hist, req.prompt_ids);
     int cur_tail = (int)cached_hist.size() - lcp_cur;
     if ((!req.spec || cached_spec) && lcp_cur>=2 && cur_tail<=120) {
@@ -4777,7 +4803,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     }
     // A tiny shared prefix must not force a long new suffix onto the serial tree.
     // Evaluate snapshots first. Keep real warm turns on the continuation path.
-    const int shared = pf_start;
+    shared = pf_start;
     if (!req.cache || (pf_start > 0 && !getenv("HYBRID5_KEEP_TINY_PREFIX") &&
          ((pf_start<8 && n_prompt>=32) || (n_prompt>=384 && pf_start<=n_prompt/8 && !getenv("HYBRID5_NO_RING"))))) {
       pf_start=0;
@@ -4793,9 +4819,9 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       cache_floor=0;
     }
 
-    std::vector<int32_t> hist;
+    } else cache_floor=client.floor;
     hist.reserve(req.prompt_ids.size() + req.max_tokens + 8);
-    for (int i = 0; i < pf_start; ++i) hist.push_back(req.prompt_ids[i]);
+    if(!resumed)hist.assign(req.prompt_ids.begin(),req.prompt_ids.begin()+pf_start);
     int32_t sampled[kMaxR] = {};
 
     if (req.spec && req.copy_spec && (!req.prediction_ids.empty() || policy.suffix>=0)) {
@@ -4821,17 +4847,18 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     int pf_start_ds = std::max(pf_start, n_prompt - 128);
     int snap_target = (req.cache && n_prompt >= 64) ? ((n_prompt - 2) & ~1) : -1;
     bool snap_saved = false;
-    int32_t first_tok = 0;
+    int32_t first_tok = resumed?client.last:0;
     int32_t cur_drafts[7] = {};
     float cur_surv[7] = {};
     int cur_n_avail = 0;
-    double dspark_ms = 0.0;
+    double dspark_ms = client.draft_ms;
     const int ds_max = std::min(req.max_drafts, dspark_local.max_drafts());
 
     int prefix=pf_start,pipe_prefix=0;
     bool track=getenv("HYBRID5_LOCAL_TIMELINE")!=nullptr;
     auto stamp_ms=[&]() {return std::chrono::duration<double,std::milli>(PfClock::now()-t_pf0).count();};
     double got=0,done=0,issued=0,last=0,cache_time=0;
+    if(!resumed){
     if (!pf_start && pipe_min && n_prompt>=pipe_min && n_prompt>=4*3072+132 && !getenv("HYBRID5_FULL_PREFILL")) {
       if(const auto* path=getenv("HYBRID5_LOCAL_FAST")) {
         int small=0;
@@ -4981,22 +5008,23 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
         snap_saved = true;
       }
     }
-    double pf_ms = early_ms+std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+    }
+    double pf_ms = resumed?client.pf_ms:early_ms+std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
 
     if(track && pipe_prefix)fprintf(stderr,"[timeline] %d %d %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f\n",
            n_prompt,req.max_tokens,int(hot.quantum_mib>0),got,done-got,issued-done,last-issued,cache_time,
            pf_ms-last-cache_time,pf_ms);
-    int n_gen = 0;
-    int steps = 0;
-    int total_drafted = 0;
-    int total_accepted = 0;
-    int copy_steps = 0;
+    int n_gen = client.generated;
+    int steps = client.steps;
+    int total_drafted = client.proposed;
+    int total_accepted = client.accepted;
+    int copy_steps = client.copies;
     bool stopped = false;
     double row_ms_sum[kMaxR + 1] = {};
     int row_ms_cnt[kMaxR + 1] = {};
 
     // Emit first token (from prefill)
-    if (req.max_tokens > 0) {
+    if (!resumed && req.max_tokens > 0) {
       ++n_gen;
       if (!write_all("{\"token\":" + std::to_string(first_tok) + "}\n")) stopped = true;
       if (first_tok == 1) stopped = true;
@@ -5005,15 +5033,35 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     solo_route=req.prediction_ids.empty() && req.spec && route.scope!=0 &&
                (route.audit!=2 || req.temperature==0);
     if(solo_route && route.audit)begin_audit();
-    auto t_dec0 = std::chrono::steady_clock::now();
-    int cur_pos = n_prompt;
+    auto t_dec0 = resumed?client.decode:PfClock::now();
+    int cur_pos = hist.size();
     int32_t bonus_tok = first_tok;
     int prev_acc = 0;
     int copy_wide_cap = 15;
     SpanEdits span_edits;
     const int max_copy = getenv("HYBRID5_COPY_ROWS") ? std::clamp(atoi(getenv("HYBRID5_COPY_ROWS")),8,kMaxR) : kMaxR;
 
+    bool handed_off=false;
+    const int reservation=h5cb::Pages::need(n_prompt,req.max_tokens);
+    const bool poll_solo=continuous() && reservation<kBatchSize;
     while (!stopped && n_gen < req.max_tokens && cur_pos + kDraftR < max_ctx) {
+      if(poll_solo && arrival() && fits_after(reservation)){
+        // The bonus was sent exactly once. Its KV is produced on the next step.
+        client.original=n_prompt;client.pages=reservation;client.cached=pf_start;
+        client.pf_ms=pf_ms;client.decode=t_dec0;client.draft_ms=dspark_ms;
+        client.last=bonus_tok;client.generated=n_gen;client.steps=steps;
+        client.copies=copy_steps;client.proposed=total_drafted;client.accepted=total_accepted;
+        client.floor=cache_floor;
+        client.approximate|=solo_route && route.core;
+        hist.push_back(bonus_tok);
+        req.prompt_ids=std::move(hist);
+        move_ring(cur_pos,0,kMainRing,0,kBatchWindow);
+        std::vector<Client> live;
+        live.emplace_back(std::move(client));
+        run_continuous(live);
+        handed_off=true;
+        break;
+      }
       int n_drafts = 0;
       bool used_copy = false;
       int32_t active_drafts[7] = {};
@@ -5190,6 +5238,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       bonus_tok = sampled[acc];
     }
 
+    if(handed_off)continue;
     // The verifier caches its inputs. Its last prediction normally remains
     // outside the KV cache. Materialize the chat terminator on a completed turn
     // so the next request can actually reuse the entire input and response.
@@ -5201,7 +5250,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     }
     if(solo_route && route.audit)finish_audit();
     // Keep only unmodified prefill snapshots for an approximate request.
-    if (req.cache && !(solo_route && route.core && route.audit!=2)) cached_hist = std::move(hist);
+    if (req.cache && !client.approximate && !(solo_route && route.core && route.audit!=2)) cached_hist = std::move(hist);
     else cached_hist.clear();
     cached_spec=req.spec;
 
@@ -5229,9 +5278,9 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
              "{\"done\":true,\"prompt_tokens\":%d,\"cached_tokens\":%d,\"gen_tokens\":%d,\"prefill_ms\":%.2f,"
              "\"decode_ms\":%.2f,\"dspark_ms\":%.2f,\"steps\":%d,\"copy_steps\":%d,\"tok_s\":%.2f,"
              "\"avg_tok_per_step\":%.2f,\"drafted\":%d,\"accepted\":%d,\"accept_pct\":%.1f,\"spec\":%s,"
-             "\"shared_tokens\":%d,\"ring_tokens\":%d,\"pipeline_tokens\":%d,\"temperature\":%.8g,\"gpu_ms_by_rows\":%s}\n",
+             "\"shared_tokens\":%d,\"ring_tokens\":%d,\"pipeline_tokens\":%d,\"temperature\":%.8g,\"batch_size\":%d,\"packed_steps\":%d,\"gpu_ms_by_rows\":%s}\n",
              n_prompt, pf_start, n_gen, pf_ms, dec_ms, dspark_ms, steps, copy_steps, tok_s, avg_step_toks,
-             total_drafted, total_accepted, acc_rate, req.spec ? "true" : "false", shared, prefix-pf_start-pipe_prefix, pipe_prefix?pipe_prefix+128:0, (double)req.temperature, rjson.c_str());
+             total_drafted, total_accepted, acc_rate, req.spec ? "true" : "false", shared, prefix-pf_start-pipe_prefix, pipe_prefix?pipe_prefix+128:0, (double)req.temperature,client.peak,client.paired,rjson.c_str());
     if(hist_file){
       unsigned int freq[kLayers][kExperts][2];
       CK(cudaMemcpyFromSymbol(freq,route_frequency,sizeof(freq)));
@@ -5239,7 +5288,8 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       out.write(reinterpret_cast<const char*>(freq),sizeof(freq));
     }
     (void)write_all(summary);
-    fprintf(stderr,
+    if(client.peak>1)log_stream(client,n_gen,steps,tok_s);
+    else fprintf(stderr,
             "[5090] req done: prompt=%d (cached=%d, %.1fms) gen=%d steps=%d (copy=%d) %.2f tok/s (%.2f tok/step) rows=%s\n",
             n_prompt, pf_start, pf_ms, n_gen, steps, copy_steps, tok_s, avg_step_toks, rjson.c_str());
     close(cfd);

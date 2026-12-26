@@ -1,4 +1,4 @@
-# Run Hybrid5 r49rc3
+# Run Hybrid5 r50cb3 with the r49rc3 profiles
 
 [English overview](README.md) · [한국어 개요](README.ko.md) · [Tuning profiles](profiles/r49rc3/)
 
@@ -87,6 +87,8 @@ python3 run.py r1 --network /path/to/network.json --weights /path/to/artifacts
 ```
 
 Wait for `[relay] connected r2 <-> r3`. Start the coordinator on the RTX host. Choose `original` for ordinary routing or `guard16` for the batched routing policy described in the [README](README.md).
+
+Continuous batching is on by default with either routing mode. Append `--no-continuous` to the coordinator command to keep fixed batches. Each stream reserves contiguous 65,536-token pages for its input and effective maximum output. Up to 16 streams can use the 16 pages. If the oldest pending request cannot fit, it waits for space. The first prompt still finishes its initial prefill before decoding can admit another stream. A later long prefill can temporarily increase the interval between tokens.
 
 ```sh
 python3 run.py coord --network /path/to/network.json --weights /path/to/coord --mode guard16

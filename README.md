@@ -2,7 +2,9 @@
 
 English · [한국어](README.ko.md) · [Setup](SETUP.md) · [Measurements](benchmarks/README.md) · [Code origins](THIRD_PARTY.md)
 
-Hybrid5 runs **DeepSeek V4.1 Flash 1214** across one RTX 5090 and four DGX Sparks. The RTX host coordinates generation and drafts tokens locally. The Sparks hold the routed experts and Engram shards. This repository contains the **r49rc3** native engine, authenticated HTTP API, tuning profiles and local build tools.
+Hybrid5 runs **DeepSeek V4.1 Flash 1214** across one RTX 5090 and four DGX Sparks. The RTX host coordinates generation and drafts tokens locally. The Sparks hold the routed experts and Engram shards. This branch adds **r50cb3 continuous batching** to the r49rc3 engine and keeps the existing profiles, workers and authenticated HTTP API.
+
+During decoding, new requests can join an active batch when their input and output budgets fit in the shared KV cache. A single remaining stream returns to the original decode path. See [setup](SETUP.md), [single-stream results](benchmarks/continuous-solo.csv) and the [validation report in Korean](CONTINUOUS.ko.md). The historical measurements below cover r49rc3 and earlier builds.
 
 With 16 simultaneous requests, Hybrid5 generated **4,096 tokens in 10.11 seconds** in the median guard16 run. That is **404.98 tokens/s across all requests**, up 16.16% from the original routing mode on the same five machines.
 

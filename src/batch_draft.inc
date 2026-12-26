@@ -107,6 +107,33 @@
     }
   }
 
+  // Commit accepted target states before a new prompt reuses the prefill
+  // scratch. A zero-count DraftSource can then propose directly from its ring.
+  void accept_slots(const uint16_t* source,const DraftSource* input,int clients,cudaStream_t st) {
+    int rows=0;
+    for(int i=0;i<clients;i++){
+      const auto& a=input[i];
+      if(a.slot<0 || a.slot>=kDraftGroup || a.count<1 || a.count>attn::kWindow ||
+         a.offset<0 || a.offset+a.count>kPrefillR || rows+a.count>kMetaRows)DIE("bad packed accept");
+      for(int r=0;r<a.count;r++)host_meta_[kDraftGroup+rows++]=make_int4(a.offset+r,a.slot,a.pos+r,0);
+    }
+    if(!rows)return;
+    CK(cudaMemcpyAsync(packed_meta_+kDraftGroup,host_meta_+kDraftGroup,rows*sizeof(int4),cudaMemcpyHostToDevice,st));
+    for(int i=0;i<rows;i+=kMaxR)accept_group(source,i,std::min(kMaxR,rows-i),st);
+    CK(cudaStreamSynchronize(st));
+  }
+
+  void promote_slot(int slot,int pos,cudaStream_t st){
+    for(auto& w:ring_)if(slot){
+      size_t bytes=size_t(attn::kRing)*kHead;
+      CK(cudaMemcpyAsync(w.kv,w.kv+slot*bytes,bytes,cudaMemcpyDeviceToDevice,st));
+      CK(cudaMemcpyAsync(w.sc,w.sc+slot*(bytes/32),bytes/32,cudaMemcpyDeviceToDevice,st));
+    }
+    int start=pos-1;
+    CK(cudaMemcpyAsync(d_start_,&start,sizeof(int),cudaMemcpyHostToDevice,st));
+    CK(cudaStreamSynchronize(st));
+  }
+
   void propose_group(const uint16_t* source,const DraftSource* input,int clients,
                      int* proposed,float* confidence,cudaStream_t st) {
     if(!clients)return;
@@ -114,7 +141,7 @@
     int rows=0;
     for(int i=0;i<clients;i++) {
       const auto& s=input[i];
-      if(s.slot<0 || s.slot>=kDraftGroup || s.count<1 || s.count>attn::kWindow ||
+      if(s.slot<0 || s.slot>=kDraftGroup || s.count<0 || s.count>attn::kWindow ||
          s.offset<0 || s.offset+s.count>kPrefillR)DIE("invalid draft source");
       host_meta_[i]=make_int4(s.slot,s.pos+s.count-1,s.token,0);
       for(int r=0;r<s.count;r++)host_meta_[kDraftGroup+rows++]=make_int4(s.offset+r,s.slot,s.pos+r,0);

@@ -1,10 +1,12 @@
 // The single long sequence and the packed sequences time-share one working KV
 // allocation. Saved prefix snapshots have a separate allocation and survive.
+#include "continuous.hpp"
 static constexpr int kBatchSize = 16;
 static constexpr int kBatchWindow = 512;
 static constexpr int kBatchContext = kContext / kBatchSize;
 static constexpr int kBatchPrompt = kBatchWindow - attn::kWindow;
 static_assert(kBatchWindow >= attn::kWindow + kMaxR);
+static_assert(kBatchContext==h5cb::Pages::size && kBatchSize==h5cb::Pages::count);
 static constexpr int kBatchRows = 1024;
 static_assert(kBatchRows<=kPrefillR);
 struct BatchRows {
@@ -12,9 +14,9 @@ struct BatchRows {
   uint32_t eids[kBatchRows * 48];
   int n=0;
   int streams=0;
-  void add(int id, const int32_t* tokens, int first, int size, const engram::HashMap& map) {
+  void add(int id, const int32_t* tokens, int first, int size, const engram::HashMap& map, int pages=1) {
     if (id<0 || id>=kBatchSize || streams>=kBatchSize || size<=0 || n+size>kBatchRows ||
-        first<0 || first+size>kBatchContext) DIE("invalid batch shape");
+        !h5cb::Pages::mask(id,pages) || first<0 || first+size>pages*kBatchContext) DIE("invalid batch shape");
     for(int i=0;i<size;i++) {slot[n+i]=id;pos[n+i]=first+i;}
     engram::hash_positions(map,tokens,nullptr,first,size,eids+48*n);
     n+=size;
@@ -66,6 +68,16 @@ struct Client {
   int generated=0,proposed=0,accepted=0;
   int hidden_offset=0,hidden_count=0,hidden_pos=0;
   bool active=true;
+  // During packed decoding prompt_ids holds committed inputs plus one
+  // emitted anchor. Restore its original length before solo copy matching.
+  int original=0,pages=0,cached=0,steps=0,paired=0,peak=1,copies=0,floor=0;
+  double pf_ms=0,draft_ms=0;
+  bool approximate=false;
+  std::chrono::steady_clock::time_point decode{};
+  bool disconnected() const {
+    pollfd p{fd,POLLRDHUP,0};
+    return fd<0 || (poll(&p,1,0)>0 && (p.revents&(POLLERR|POLLHUP|POLLNVAL|POLLRDHUP)));
+  }
   bool send_all(const char* data,size_t bytes) const {
     while(bytes){
       ssize_t n=send(fd,data,bytes,MSG_NOSIGNAL);

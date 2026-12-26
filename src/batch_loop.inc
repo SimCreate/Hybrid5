@@ -11,6 +11,8 @@
   CK(cudaHostAlloc(&batch_surv,kBatchSize*8*sizeof(float),cudaHostAllocDefault));
   for(int i=0;i<batch_size;i++) dspark_local.alloc_snapshot(draft_kv[i],draft_sc[i]);
 
+#include "continuous.inc"
+
   auto run_batch = [&](std::vector<Client>& clients,int begin,double prefix_ms) {
     auto start=PfClock::now();
     const int count=(int)clients.size();
@@ -21,6 +23,8 @@
     cached_spec=false;
     if(!begin)reset_kv(true);
     Sampling sample{};
+    Sampling zeros[kMaxR]{};
+    CK(cudaMemcpyToSymbolAsync(packed_sampler,zeros,sizeof(zeros),0,cudaMemcpyHostToDevice,st));
     CK(cudaMemcpyToSymbolAsync(sampler,&sample,sizeof(sample),0,cudaMemcpyHostToDevice,st));
     BatchRows prompt;
     int32_t tokens[kBatchRows], out[kMaxR];
@@ -36,7 +40,7 @@
       c.hidden_count=original[i]-c.hidden_pos;
       prompt.add(i,hist.data(),0,original[i],emap);
     }
-    run_prefill_chunk({},0,tokens,prompt.n,true,draft,out,&prompt,0,begin);
+    run_prefill_chunk({},0,tokens,prompt.n,true,draft || continuous(),out,&prompt,0,begin);
     auto decode=PfClock::now();
     double pf=prefix_ms+std::chrono::duration<double,std::milli>(decode-start).count();
     int total=0,steps=0;
@@ -70,6 +74,19 @@
       if(!c.active) {close(c.fd);c.fd=-1;}
     };
     for (int i=0;i<count;i++)commit(i,out[i]);
+    if(continuous()){
+      DraftSource src[kBatchSize];
+      int n=0;
+      for(int i=0;i<count;i++){
+        auto& c=clients[i];
+        if(c.fd<0)continue;
+        c.original=original[i];c.pages=1;c.pf_ms=pf;c.peak=count;c.decode=decode;
+        src[n++]={i,c.hidden_offset,c.hidden_count,c.hidden_pos,c.last};
+      }
+      dspark_local.accept_slots(U(d_pf_main_hidden),src,n,st);
+      run_continuous(clients);
+      return;
+    }
     while (true) {
       int active=0;
       for (auto& c:clients)active+=c.active;
