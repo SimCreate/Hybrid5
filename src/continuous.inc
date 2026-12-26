@@ -18,7 +18,7 @@
       pending.push_back(std::move(c));
     }
     auto& c=pending.front();
-    if(c.fd<0)return false; // ordered shutdown sentinel
+    if(c.fd<0 || !c.req.images.empty())return false; // shutdown or solo vision request
     if(c.disconnected()){close(c.fd);pending.pop_front();return false;}
     c.original=int(c.req.prompt_ids.size());
     c.req.max_tokens=std::min(c.req.max_tokens,kContext-c.original-kDraftR);
@@ -214,7 +214,7 @@
           Snapshot* best=nullptr;
           if(c.req.cache)for(auto& prefix:slots){
             int n=prefix.ids.size();
-            if(n>offset && n<c.original && (!c.req.spec || prefix.spec) &&
+            if(prefix.pictures.empty() && n>offset && n<c.original && (!c.req.spec || prefix.spec) &&
                std::equal(prefix.ids.begin(),prefix.ids.end(),c.req.prompt_ids.begin())){
               offset=n;best=&prefix;
             }

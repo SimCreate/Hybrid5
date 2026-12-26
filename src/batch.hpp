@@ -97,7 +97,7 @@ struct Client {
     return true;
   }
   bool eligible() const {
-    return fd>=0 && req.spec && req.temperature==0.f && req.prediction_ids.empty() &&
+    return fd>=0 && req.images.empty() && req.spec && req.temperature==0.f && req.prediction_ids.empty() &&
            req.prompt_ids.size()>=16 && req.prompt_ids.size()<=kBatchPrompt &&
            req.prompt_ids.size()+req.max_tokens<=kBatchContext;
   }
@@ -114,6 +114,7 @@ static Client read_client(int srv) {
   std::string line;
   char buf[65536];
   bool complete=false;
+  size_t extra=0;
   while(true) {
     ssize_t n=read(c.fd,buf,sizeof(buf));
     if(n<0 && errno==EINTR)continue;
@@ -121,12 +122,36 @@ static Client read_client(int srv) {
     auto* nl=static_cast<char*>(memchr(buf,'\n',n));
     line.append(buf,nl?nl-buf:n);
     if(line.size()>16u*1024*1024)break;
-    if(nl){complete=true;break;}
+    if(nl){
+      complete=true;
+      extra=n-(nl+1-buf);
+      std::memmove(buf,nl+1,extra);
+      break;
+    }
   }
+  // A single read can contain both the newline and the first binary rows.
+  auto read_images=[&]{
+    size_t offset=0;
+    for(auto& s:c.req.images.spans){
+      s.values.resize(size_t(s.count)*kDim);
+      auto* dst=reinterpret_cast<char*>(s.values.data());
+      size_t left=s.values.size()*2;
+      size_t take=std::min(left,extra-offset);
+      std::memcpy(dst,buf+offset,take);
+      offset+=take;dst+=take;left-=take;
+      while(left){
+        ssize_t n=read(c.fd,dst,left);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0)return false;
+        dst+=n;left-=n;
+      }
+    }
+    return offset==extra;
+  };
   if(complete && line=="{\"cmd\":\"shutdown\"}") {
     close(c.fd);
     c.fd=-2;
-  } else if(!complete || !parse_req_line(line,c.req)){
+  } else if(!complete || !parse_req_line(line,c.req) || !read_images()){
     if(!line.empty()){
       const char* err="{\"error\":\"bad request\"}\n";
       c.send_all(err,strlen(err));

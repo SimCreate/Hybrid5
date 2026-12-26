@@ -1,4 +1,4 @@
-# Run Hybrid5 r50cb3 with the r49rc3 profiles
+# Run Hybrid5 r51vl2 with the r49rc3 profiles
 
 [English overview](README.md) · [한국어 개요](README.ko.md) · [Tuning profiles](profiles/r49rc3/)
 
@@ -99,6 +99,8 @@ Once the coordinator reports `READY! Listening`, start the API on the same host.
 ```sh
 .venv/bin/python run.py api --weights /path/to/tokenizer
 ```
+
+For screenshots and other images, see [native vision](VISION.md) and add `--vision-command ./vision-command.json` to the API command.
 
 Only `GET /health` allows a request without a bearer token. `GET /v1/models` and `POST /v1/chat/completions` require authentication. The example below avoids putting the key on a command line.
 

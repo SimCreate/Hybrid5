@@ -4,6 +4,7 @@ import uuid
 from .fast_tokenize import tokenize
 from tokenizers.decoders import DecodeStream
 from . import encoding as enc
+from .vision_bridge import ImageError
 
 # Same aliases as the model's chat_template.jinja.
 EFFORTS = {"minimal":50, "low":50, "medium":75, "high":75, "xhigh":75, "max":100}
@@ -38,7 +39,7 @@ def settings(req):
         raise ValueError("Invalid thinking mode")
     return ("thinking",effort or 75) if active else ("chat",None)
 
-def prompt(req,tok):
+def prompt(req,tok,images=None):
     mode,effort = settings(req)
     messages = []
     for m in req.messages:
@@ -49,9 +50,21 @@ def prompt(req,tok):
             raise ValueError("Invalid role")
         content = msg.setdefault("content","")
         if isinstance(content,list):
-            if any(b.get("type") not in ("text","input_text") for b in content):
-                raise ValueError("This backend accepts text blocks only")
-            msg["content"] = "\n\n".join(b["text"] for b in content)
+            if all(b.get("type") in ("text","input_text") for b in content):
+                msg["content"] = "\n\n".join(b["text"] for b in content)
+            else:
+                if images is None or msg["role"] not in ("user", "tool"):
+                    raise ImageError("Images require a user or tool message")
+                blocks = []
+                for block in content:
+                    kind = block.get("type")
+                    if kind in ("text","input_text"):
+                        blocks.append({"type":"text","text":block["text"]})
+                    elif kind in ("image","image_url"):
+                        blocks.append(block)
+                    else:
+                        raise ImageError("Unsupported content block")
+                msg["content"] = blocks
         if not msg.get("reasoning_content") and m.reasoning:
             msg["reasoning_content"] = m.reasoning
         messages.append(msg)
@@ -71,7 +84,9 @@ def prompt(req,tok):
             messages[0]["content"]+="\nUse an available tool for this request."
         if not req.parallel_tool_calls:
             messages[0]["content"]+="\nCall at most one tool per turn."
-    rendered=enc.encode_messages(messages,mode,reasoning_effort=effort)
+    rendered,media=enc.encode_messages(messages,mode,reasoning_effort=effort,return_multi_modal_data=True)
+    if images is not None:
+        images.extend(media["images"])
     ids=tokenize(rendered,tok)
     return ids,mode,effort,names
 

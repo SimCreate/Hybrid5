@@ -88,6 +88,8 @@ def main():
     parser.add_argument("role", choices=ROLES)
     parser.add_argument("--network", type=Path)
     parser.add_argument("--weights", type=Path)
+    parser.add_argument("--vision-command", type=Path,
+                        help="API only: private JSON argv for the native image worker")
     parser.add_argument("--mode", choices=("original", "guard16"), default="guard16")
     parser.add_argument("--no-continuous", action="store_true",
                         help="Use the original fixed batches on the coordinator")
@@ -98,6 +100,13 @@ def main():
     rank = int(role[1]) if is_worker else 0
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("HYBRID5_", "DSGB10_")) and k != "API_KEY" and not k.endswith("_API_KEY")}
+    if args.vision_command is not None:
+        if role != "api":
+            parser.error("--vision-command is only valid with api")
+        argv = json.loads(args.vision_command.read_text())
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x and "\0" not in x for x in argv):
+            parser.error("Expected a JSON array of nonempty arguments")
+        env["HYBRID5_VISION_COMMAND"] = json.dumps(argv)
     if role != "api":
         verify_profile()
         if args.network is None:

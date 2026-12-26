@@ -1,4 +1,4 @@
-"""Authenticated HTTP service and generation defaults for the deployed r49rc3."""
+"""Authenticated HTTP service and generation defaults for Hybrid5."""
 import json
 from secrets import compare_digest
 import api_key
@@ -11,7 +11,17 @@ def create_app(engine):
     from fastapi import FastAPI, HTTPException
     from api1214.protocol import settings
 
-    app = FastAPI(title=engine.app.title, version=engine.app.version)
+    from contextlib import asynccontextmanager
+    from api1214.vision_bridge import encoder
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            await encoder.close()
+
+    app = FastAPI(title=engine.app.title, version=engine.app.version, lifespan=lifespan)
     app.get("/v1/models")(engine.list_models)
 
     @app.get("/health")

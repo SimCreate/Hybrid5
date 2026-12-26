@@ -14,6 +14,7 @@ if __name__ == "__main__":
     raise SystemExit("Use python3 api/authenticated_api.py")
 
 from api1214.protocol import Completion, prompt
+from api1214 import vision_bridge as vision
 import asyncio
 import json
 import os
@@ -49,7 +50,7 @@ END_THINK_ID = 128822
 tok = Tokenizer.from_file(os.path.join(WEIGHTS_DIR, "tokenizer.json"))
 engine_slots = asyncio.Semaphore(32)
 
-app = FastAPI(title="Hybrid5 DeepSeek-V4.1-Flash-1214 API", version="1.0.0")
+app = FastAPI(title="Hybrid5 DeepSeek-V4.1-Flash-1214 API", version="1.1.0")
 
 
 class ChatMessage(BaseModel):
@@ -104,8 +105,12 @@ def build_prompt_ids(messages: List[ChatMessage], enable_thinking: bool) -> List
 async def query_daemon(payload: Dict[str, Any]) -> AsyncIterator[Dict[str, Any]]:
     reader, writer = await asyncio.open_connection(DAEMON_HOST, DAEMON_PORT)
     try:
+        rows = payload.pop("_image_rows", ())
         writer.write(to_json(payload) + b"\n")
         await writer.drain()
+        for block in rows:
+            writer.write(block)
+            await writer.drain()
         while True:
             raw = await reader.readline()
             if not raw:
@@ -127,7 +132,7 @@ async def health():
         )
         writer.close()
         await writer.wait_closed()
-        return {"status": "ok", "model": MODEL_ID, "context_window": CONTEXT_WINDOW, "daemon": f"{DAEMON_HOST}:{DAEMON_PORT}"}
+        return {"status": "ok", "vision_configured": bool(os.getenv("HYBRID5_VISION_COMMAND")), "model": MODEL_ID, "context_window": CONTEXT_WINDOW, "daemon": f"{DAEMON_HOST}:{DAEMON_PORT}"}
     except Exception as e:
         raise HTTPException(status_code=503, detail=f"daemon unavailable: {e}")
 
@@ -153,7 +158,14 @@ async def chat_completions(req: ChatCompletionReq):
     if req.temperature>0 and (req.temperature<1e-5 or req.top_p!=1.0):
         raise HTTPException(400,"Sampling requires temperature >= 0.00001 and top_p=1")
     try:
-        prompt_ids, mode, effort, names = prompt(req,tok)
+        images = []
+        prompt_ids, mode, effort, names = prompt(req,tok,images)
+        if images:
+            prompt_ids, spans, rows = await vision.expand(prompt_ids, images, CONTEXT_WINDOW-9)
+    except vision.ImageError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except vision.Unavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     except (ValueError,TypeError,KeyError,AttributeError,AssertionError,NotImplementedError) as exc:
         raise HTTPException(400,"Invalid chat history, tool schema or reasoning settings") from exc
     room=CONTEXT_WINDOW-len(prompt_ids)-8
@@ -181,6 +193,12 @@ async def chat_completions(req: ChatCompletionReq):
         "top_p": req.top_p,
         "seed": req.seed if req.seed is not None else secrets.randbits(64),
     }
+    if images:
+        # A text-only daemon must reject these requests rather than generating
+        # from the placeholder IDs if the two components are upgraded separately.
+        payload["vision_prompt_ids"] = payload.pop("prompt_ids")
+        payload["image_spans"] = spans
+        payload["_image_rows"] = rows
     comp_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
 
@@ -206,6 +224,8 @@ async def chat_completions(req: ChatCompletionReq):
                                prompt_tokens_details=dict(cached_tokens=msg.get("cached_tokens",0)),
                                completion_tokens_details=dict(reasoning_tokens=decoder.reason_tokens))
                     msg.update(reasoning_effort=effort,thinking_mode=mode,tool_count=len(names))
+                    if images:
+                        msg.update(image_count=len(images), image_tokens=sum(spans[1::2]))
                     yield {},reason,dict(usage=usage,hybrid5_stats=msg)
                     return
             raise ValueError("Engine disconnected before completion")

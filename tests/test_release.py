@@ -44,6 +44,18 @@ class ReleaseTests(TestCase):
         with self.assertRaises(ValueError):
             run.network(self.example, 0, True)
 
+    def test_vision_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cmd = Path(directory) / "cmd.json"
+            cmd.write_text('["python3", "-I", "vision_worker.py", "/model"]')
+            args = ["run.py", "api", "--check", "--vision-command", str(cmd)]
+            with patch.object(sys, "argv", args), patch("run.os.execve") as start, patch("builtins.print"):
+                run.main()
+                start.assert_not_called()
+                cmd.write_text('[]')
+                with patch("sys.stderr"), self.assertRaises(SystemExit):
+                    run.main()
+
     def test_launcher(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

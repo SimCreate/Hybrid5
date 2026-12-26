@@ -1,4 +1,10 @@
-# Hybrid5 r50cb3 continuous batching
+# Hybrid5 r51vl2 native vision
+
+- [Image worker](api/vision_worker.py) loads the checkpoint's own ViT, aligner and image delimiters. [The API](api/api1214/vision_bridge.py) validates inline data, caches embeddings and accounts for expanded positions.
+- [The coordinator](src/daemon.cu) now injects image rows, applies per-layer vision routing and masks Engram over image spans. Prefix reuse distinguishes pictures with identical dimensions. Existing text-only requests retain continuous batching.
+- [Configuration and validation](VISION.md) cover the optional worker, input limits, tool-result replay and the local daemon protocol.
+
+## Hybrid5 r50cb3 continuous batching
 
 The [coordinator scheduler](src/continuous.inc) admits requests during decoding, releases KV reservations on completion or disconnect, and restores the single-stream path when one request remains. It retains the r49rc3 profiles. See [validation and operating notes](CONTINUOUS.ko.md).
 

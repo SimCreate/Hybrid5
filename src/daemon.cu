@@ -2799,13 +2799,17 @@ struct CoordLayerW {
   const bf16* ix_wproj = nullptr;
   const uint8_t* gate;
   const float* gate_bias;
+  const float* vision_bias;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   const float *hc_fn[2], *hc_base[2], *hc_scale[2];
   const uint8_t *e_wkv = nullptr, *e_skv = nullptr;
   float* e_w = nullptr;
 };
 
+#include "vision.hpp"
+static_assert(kDim==h5vision::width);
 struct Req {
+  h5vision::Images images;
   std::vector<int32_t> prompt_ids;
   std::vector<int32_t> prediction_ids;
   int max_tokens = 256;
@@ -2818,7 +2822,7 @@ struct Req {
   int max_drafts = 7;
 };
 
-static void parse_int_array(const std::string& line, const std::string& key, std::vector<int32_t>& out) {
+static void parse_int_array(const std::string& line, const std::string& key, std::vector<int32_t>& out,int limit=kVocab) {
   out.clear();
   std::string pat = "\"" + key + "\":[";
   auto p = line.find(pat);
@@ -2832,7 +2836,7 @@ static void parse_int_array(const std::string& line, const std::string& key, std
     if (s >= e) break;
     char* nxt = nullptr;
     long v = strtol(s, &nxt, 10);
-    if (nxt == s || v < 0 || v >= kVocab || nxt > e || out.size() >= kContext) {
+    if (nxt == s || v < 0 || v >= limit || nxt > e || out.size() >= kContext) {
       out.assign(1, -1);
       return;
     }
@@ -3043,8 +3047,14 @@ static bool parse_req_line(const std::string& line, Req& req) {
     if (p == std::string::npos) return def;
     return atof(line.c_str() + p + pat.size());
   };
-  parse_int_array(line, "prompt_ids", req.prompt_ids);
+  const bool vision_request=line.find("\"image_spans\"")!=std::string::npos;
+  parse_int_array(line, vision_request?"vision_prompt_ids":"prompt_ids", req.prompt_ids);
   parse_int_array(line, "prediction_ids", req.prediction_ids);
+  if(vision_request){
+    std::vector<int32_t> layout;
+    parse_int_array(line,"image_spans",layout,kContext);
+    if(layout.empty() || !req.images.init(req.prompt_ids,layout))return false;
+  }
   req.max_tokens = (int)find_num("max_tokens", 256);
   req.thresh = (float)find_num("thresh", 0.32);
   req.temperature = (float)find_num("temperature", 0.0);
@@ -3141,6 +3151,8 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     }
     w.gate = (const uint8_t*)wf[p + "ffn.gate.weight"].data;
     w.gate_bias = (const float*)wf[p + "ffn.gate.bias"].data;
+    const auto* vl=wf.find(p + "ffn.gate.bias_vl");
+    w.vision_bias=vl && vl->bytes==kExperts*sizeof(float)?(const float*)vl->data:nullptr;
     w.sh_w1 = (const uint8_t*)wf[p + "ffn.shared_experts.w1.weight"].data;
     w.sh_s1 = (const uint8_t*)wf[p + "ffn.shared_experts.w1.scale"].data;
     w.sh_w3 = (const uint8_t*)wf[p + "ffn.shared_experts.w3.weight"].data;
@@ -3381,7 +3393,9 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
 
   // Each saved prefix owns its compressed keys, indices and carry. Only the
   // last 128 window rows can be read at the first position after the prefix.
+  h5vision::Images images, cached_images;
   struct Snapshot {
+    h5vision::Images pictures;
     std::vector<int32_t> ids;
     uint8_t *data=nullptr, *ds_kv=nullptr, *ds_sc=nullptr;
     uint64_t used=0;
@@ -3435,6 +3449,13 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       if(slot.ids==ids) {dst=&slot;break;}
       if(slot.used<dst->used) dst=&slot;
     }
+    // Keep at most one image snapshot. Never let a text-only batch
+    // restore a prefix containing unresolved image placeholders.
+    if(!images.empty())for(auto& slot:slots)if(!slot.pictures.empty()){
+      slot.ids.clear();
+      slot.pictures={};
+    }
+    dst->pictures=images;
     dst->ids=ids;
     dst->spec=spec;
     if(lane<0)transfer_snapshot(*dst,true);
@@ -3654,6 +3675,8 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
   HintPolicy hints;
   int* d_hint_idx=nullptr;
   bf16 *d_hint_x=nullptr,*d_hint_next=nullptr,*d_hint_norm=nullptr;
+  // Only the solo route has image spans. Keep the active object alive through decode
+  // so the Engram look-back for the first generated tokens is also masked.
   float *d_hint_gate=nullptr,*d_hint_wt=nullptr;
   ExpertHint* d_hint_save=nullptr;
   if(getenv("HYBRID5_HINT_PLAN")) {
@@ -4106,6 +4129,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       int32_t tail[kMaxR + engram::kMaxNgram - 1];
       if (back) std::copy_n(hist_prefix.end()-back,back,tail);
       std::copy_n(toks,R,tail+back);
+      if(!images.empty())images.mask(tail,pos0-back,back+R);
       engram::hash_positions(emap, tail, nullptr, back, R, eids);
     }
 
@@ -4282,6 +4306,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       int32_t tail[kPrefillR + engram::kMaxNgram - 1];
       if (back) std::copy_n(hist_prefix.end()-back,back,tail);
       std::copy_n(toks,M,tail+back);
+      if(!images.empty())images.mask(tail,pos0-back,back+M);
       engram::hash_positions(emap, tail, nullptr, back, M, eids);
     }
 
@@ -4330,6 +4355,10 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
         int ei = model::engram_index(L);
         dsk::Fp8Seg eseg{w.e_wkv, w.e_skv, d_ekv, kFullEngramN};
         dsk::hybrid_gemm_fp8_p(buf.eq[ei], buf.es[ei], M, &eseg, 1, kEngramK, st);
+        // The checkpoint gates off the Engram residual over the entire image span.
+        if(txL_d && !images.empty())images.runs(pos0,M,[&](int r,int count,const auto&,int){
+          CK(cudaMemset2DAsync(d_ekv+(size_t(r)*5+4)*kDim,5*kDim*2,0,kDim*2,count,st));
+        });
         k_engram_apply_5090_R<<<dim3(4, M), 256, 0, st>>>(d_x, d_ekv, w.e_w);
         fresh = true;
       }
@@ -4492,6 +4521,10 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       dsk::rmsnorm(d_yraw,w.ffn_norm,M,kDim,kNormEps,d_y,outq?outq:d_yq,outs?outs:d_ys,st);
       dsk::hybrid_gemm_bf16_p(d_y, M, w.gate, kExperts, kDim, d_gl, st);
       dsk::router_topk(d_gl, w.gate_bias, M, kExperts, d_ridx, d_rwts, kRouteScale, st);
+      if(txL_d && !images.empty())images.runs(pos0,M,[&](int r,int count,const auto&,int){
+        dsk::router_topk(d_gl+r*kExperts,w.vision_bias,count,kExperts,
+                         d_ridx+r*kTopK,d_rwts+r*kTopK,kRouteScale,st);
+      });
       stamp(16*L+8);
       if(txL_d) k_pack_moe_single_R<<<32, 256, 0, st>>>(d_yq, d_ys, d_ridx, d_rwts, txL_d, M);
       stamp(16*L+9);
@@ -4527,6 +4560,15 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     CK(cudaMemcpyAsync(d_toks, toks, (size_t)M * 4, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_pos, pos_arr, (size_t)M * 4, cudaMemcpyHostToDevice, st));
     if(!begin && !replay_floor)k_embed_R<<<M, 256, 0, st>>>(d_embed, d_toks, d_x, d_pm[0]);
+    // d_y is scratch until the first layer. Copy each learned row just once
+    // across PCIe, then replicate it into all four hyperconnections.
+    if(!images.empty())images.runs(pos0,M,[&](int r,int count,const auto& span,int offset){
+      CK(cudaMemcpyAsync(d_y,span.values.data()+size_t(offset)*kDim,
+                         size_t(count)*kDim*2,cudaMemcpyHostToDevice,st));
+      for(int c=0;c<kHc;c++)
+        CK(cudaMemcpy2DAsync(d_x+(size_t(r)*kHc+c)*kDim,kHcDim*2,d_y,kDim*2,
+                             kDim*2,count,cudaMemcpyDeviceToDevice,st));
+    });
 
     uint8_t* txL = left.tx_base + slot_off(1);
     uint8_t* txR = right.tx_base + slot_off(1);
@@ -4760,6 +4802,19 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     }
     int cfd=client.fd;
     Req& req=client.req;
+    images=std::move(req.images);
+    if(!images.empty()){
+      bool ready=true;
+      for(int l=0;l<kLayers;l++)ready &= lw[l].vision_bias!=nullptr;
+      if(!ready){
+        constexpr char error[]="{\"error\":\"missing vision routing weights\"}\n";
+        client.send_all(error,sizeof(error)-1);
+        close(cfd);
+        images={};
+        continue;
+      }
+      req.copy_spec=false;
+    }
 
     int n_prompt = resumed?client.original:(int)req.prompt_ids.size();
     std::vector<int32_t> hist;
@@ -4783,7 +4838,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     int pf_start = resumed?client.cached:0;
     int shared=pf_start;
     if(!resumed){
-    int lcp_cur = calc_lcp(cached_hist, req.prompt_ids);
+    int lcp_cur = images.shared(cached_images,calc_lcp(cached_hist, req.prompt_ids));
     int cur_tail = (int)cached_hist.size() - lcp_cur;
     if ((!req.spec || cached_spec) && lcp_cur>=2 && cur_tail<=120) {
       int raw=std::min(lcp_cur,n_prompt-1);
@@ -4796,6 +4851,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     for(auto& slot:slots) {
       int n=slot.ids.size();
       if(n>pf_start && n<n_prompt && (!req.spec || slot.spec) &&
+         slot.pictures.shared(images,n)==n &&
          std::equal(slot.ids.begin(),slot.ids.end(),req.prompt_ids.begin())) {
         best=&slot;
         pf_start=n;
@@ -4845,7 +4901,14 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     // Batched Tensor-Core Prefill (M <= kPrefillR) for long prompts + R <= 8 CUDA-Graph tail;
     // Save a prefix snapshot before the final assistant marker.
     int pf_start_ds = std::max(pf_start, n_prompt - 128);
+    // Packed, ring and pipelined kernels handle text only. They may still
+    // accelerate a long text prefix before the first screenshot.
+    const int text_end=images.text_prefix(n_prompt);
     int snap_target = (req.cache && n_prompt >= 64) ? ((n_prompt - 2) & ~1) : -1;
+    if(!images.empty() && snap_target>0){
+      const auto& last_image=images.spans.back();
+      if(snap_target<last_image.start+last_image.count)snap_target=-1;
+    }
     bool snap_saved = false;
     int32_t first_tok = resumed?client.last:0;
     int32_t cur_drafts[7] = {};
@@ -4859,7 +4922,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     auto stamp_ms=[&]() {return std::chrono::duration<double,std::milli>(PfClock::now()-t_pf0).count();};
     double got=0,done=0,issued=0,last=0,cache_time=0;
     if(!resumed){
-    if (!pf_start && pipe_min && n_prompt>=pipe_min && n_prompt>=4*3072+132 && !getenv("HYBRID5_FULL_PREFILL")) {
+    if (!pf_start && pipe_min && text_end>=pipe_min && text_end>=4*3072+132 && !getenv("HYBRID5_FULL_PREFILL")) {
       if(const auto* path=getenv("HYBRID5_LOCAL_FAST")) {
         int small=0;
         std::ifstream in(path);
@@ -4867,7 +4930,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       }
       hot.borrow();
       if(track)got=stamp_ms();
-      prefix=pipe_prefix=encode_prefix(req.prompt_ids,hist,snap_target>0?snap_target:n_prompt)-128;
+      prefix=pipe_prefix=encode_prefix(req.prompt_ids,hist,images.empty()?(snap_target>0?snap_target:n_prompt):(text_end&~1))-128;
       // d_x and d_yraw hold the final 128 encoder states. The loop below
       // only runs layers 20..39 and commits these 128 tokens to history once.
       hist.resize(prefix);
@@ -4875,10 +4938,10 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       if(track)done=stamp_ms();
       hot.upload();
       if(track)issued=stamp_ms();
-    } else if (!pf_start && n_prompt>=384 && !getenv("HYBRID5_NO_RING")) {
+    } else if (!pf_start && text_end>=384 && !getenv("HYBRID5_NO_RING")) {
       // CED exports the final decoder window and DSpark features. Full mode computes its own tail.
       bool ced=!getenv("HYBRID5_FULL_PREFILL");
-      prefix=ced ? ((n_prompt-2)&~15) : ((n_prompt-128)&~255);
+      prefix=ced ? ((text_end-2)&~15) : ((text_end-128)&~255);
       cache_floor=prefix;
       ++seq;
       size_t bytes=(ced?128ull*15360*2:0)+40ull*128*528 + (size_t)prefix*5/2*356 + 4*2*16*512*4;
@@ -4951,11 +5014,14 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
       if (snap_target > i && snap_target < next_stop) next_stop = snap_target;
       int span = next_stop - i;
 
-      if (span >= 16) {
+      bool image_tail=false;
+      if(span<16)images.runs(i,span,[&](int,int,const auto&,int){image_tail=true;});
+      if (span >= 16 || image_tail) {
         int M = (pipe_prefix && i==pipe_prefix)?128:std::min(pf_rows,span);
         // Avoid paying another 40 small MoE launches for a very short tail.
         if ((!pipe_prefix || i!=pipe_prefix) && span > pf_rows && span - pf_rows < 512 && pf_rows >= 1024)
           M = ((span / 2 + 63) / 64) * 64;
+        if(!images.empty() && M>=32 && span>M && span-M<16)M-=16;
         bool is_final = (i + M == n_prompt);
         bool need_mh = (req.spec && i + M > pf_start_ds);
         run_prefill_chunk(hist, i, req.prompt_ids.data() + i, M, is_final, need_mh, &first_tok,nullptr,i==pipe_prefix?pipe_prefix:0,early_layers);
@@ -5043,7 +5109,7 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
 
     bool handed_off=false;
     const int reservation=h5cb::Pages::need(n_prompt,req.max_tokens);
-    const bool poll_solo=continuous() && reservation<kBatchSize;
+    const bool poll_solo=images.empty() && continuous() && reservation<kBatchSize;
     while (!stopped && n_gen < req.max_tokens && cur_pos + kDraftR < max_ctx) {
       if(poll_solo && arrival() && fits_after(reservation)){
         // The bonus was sent exactly once. Its KV is produced on the next step.
@@ -5252,6 +5318,8 @@ static void run_coord_daemon(const std::string& wdir, int listen_port) {
     // Keep only unmodified prefill snapshots for an approximate request.
     if (req.cache && !client.approximate && !(solo_route && route.core && route.audit!=2)) cached_hist = std::move(hist);
     else cached_hist.clear();
+    cached_images=std::move(images);
+    images={};
     cached_spec=req.spec;
 
     double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
